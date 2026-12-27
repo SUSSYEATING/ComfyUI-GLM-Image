@@ -20,7 +20,7 @@ import contextlib
 import json
 import logging
 import os
-from typing import Any, List, Optional, Tuple
+from typing import Any, Iterable, List, Optional, Tuple
 
 import numpy as np
 from PIL import Image
@@ -311,6 +311,8 @@ def _ensure_base_support(base_model_selection: str, need_bf16_dit: bool, need_bf
 
 
 def _comfy_image_to_pils(img_tensor: torch.Tensor) -> List[Image.Image]:
+    if not isinstance(img_tensor, torch.Tensor):
+        raise TypeError("Expected an in-memory ComfyUI IMAGE tensor.")
     arr = (img_tensor.detach().cpu().clamp(0.0, 1.0).numpy() * 255.0).round().astype(np.uint8)
     if arr.ndim == 3:
         arr = arr[None, ...]
@@ -341,16 +343,58 @@ def _parse_int_list(raw: str) -> Optional[List[int]]:
     return [int(round(float(p.strip()))) for p in s.replace("\n", ",").split(",") if p.strip()]
 
 
+class GLMImageList:
+    """Opaque in-memory handle for GLM-Image condition image stacks (cannot be forged via JSON API prompts)."""
+
+    __slots__ = ("images",)
+
+    def __init__(self, images: Iterable[Image.Image]):
+        if isinstance(images, (str, bytes, bytearray, os.PathLike)):
+            raise TypeError("GLM_IMAGE_LIST must contain in-memory PIL images.")
+        validated: List[Image.Image] = []
+        for im in images:
+            if not isinstance(im, Image.Image):
+                raise TypeError("GLM_IMAGE_LIST must contain only in-memory PIL.Image.Image objects.")
+            validated.append(im)
+        self.images: Tuple[Image.Image, ...] = tuple(validated)
+
+    def __len__(self) -> int:
+        return len(self.images)
+
+
+def _validate_cond_images(cond_images: Optional[Any]) -> Optional[List[Image.Image]]:
+    """Ensure condition images are strictly in-memory PIL.Image objects (rejecting strings, paths, URLs, etc.)."""
+    if cond_images is None:
+        return None
+    if isinstance(cond_images, GLMImageList):
+        return list(cond_images.images) if cond_images.images else None
+    if not isinstance(cond_images, (list, tuple)):
+        raise TypeError("Condition images must be a sequence of in-memory PIL images.")
+    out: List[Image.Image] = []
+    for im in cond_images:
+        if not isinstance(im, Image.Image):
+            raise TypeError(
+                "Condition images must be in-memory PIL.Image.Image objects (strings, paths, and URLs are not allowed)."
+            )
+        out.append(im)
+    return out if out else None
+
+
 def _collect_condition_images(
     images_tuple: Tuple[Optional[torch.Tensor], ...],
-    extra_images: Optional[List[Image.Image]] = None,
+    extra_images: Optional[GLMImageList] = None,
 ) -> Optional[List[Image.Image]]:
     out: List[Image.Image] = []
     for t in images_tuple:
         if t is not None:
             out.extend(_comfy_image_to_pils(t))
-    if extra_images:
-        out.extend(extra_images)
+    if extra_images is not None:
+        if not isinstance(extra_images, GLMImageList):
+            raise TypeError("Invalid GLM_IMAGE_LIST handle; expected output from GLMImageReferenceStack.")
+        for im in extra_images.images:
+            if not isinstance(im, Image.Image):
+                raise TypeError("GLM_IMAGE_LIST must contain only in-memory PIL.Image.Image objects.")
+            out.append(im)
     return out if out else None
 
 
@@ -580,6 +624,7 @@ class GLMImageHandle:
         ar_top_k: int = 0,
         ar_repetition_penalty: float = 1.0,
     ) -> Tuple[torch.Tensor, Optional[List[torch.Tensor]], Optional[List[torch.Tensor]]]:
+        cond_images = _validate_cond_images(cond_images)
         pipe = self.ensure_built()
         dev = self.load_device
         self._load_patchers([self.vlm_patcher])
@@ -613,7 +658,7 @@ class GLMImageHandle:
         seed: int,
         num_images_per_prompt: int,
         cond_images: Optional[List[Image.Image]],
-        prior_bundle: Optional[dict],
+        prior_bundle: Optional[GLMPriorBundle],
         init_latents: Optional[torch.Tensor],
         ar_do_sample: bool,
         ar_seed: int,
@@ -630,7 +675,8 @@ class GLMImageHandle:
         custom_sigmas: Optional[List[float]],
         custom_timesteps: Optional[List[int]],
         pbar,
-    ) -> Tuple[List[Image.Image], torch.Tensor, dict]:
+    ) -> Tuple[List[Image.Image], torch.Tensor, GLMPriorBundle]:
+        cond_images = _validate_cond_images(cond_images)
         pipe = self.ensure_built()
         dev = self.load_device
         eff_ar_seed = seed if ar_seed < 0 else ar_seed
@@ -827,6 +873,7 @@ def _execute_generation(
 ):
     if not isinstance(model, GLMImageHandle):
         raise TypeError("Invalid GLM_IMAGE_PIPE handle.")
+    cond_images = _validate_cond_images(cond_images)
     if prior_tokens is not None:
         if not isinstance(prior_tokens, GLMPriorBundle):
             raise TypeError("Invalid GLM_PRIOR_TOKENS handle.")
@@ -840,7 +887,11 @@ def _execute_generation(
     timesteps = _parse_int_list(custom_timesteps)
     eff_steps = len(sigmas) if sigmas else (len(timesteps) if timesteps else int(num_inference_steps))
     pbar = comfy.utils.ProgressBar(max(1, eff_steps))
-    init_lat = latents["samples"] if isinstance(latents, dict) and "samples" in latents else None
+    init_lat = None
+    if latents is not None:
+        if not isinstance(latents, dict) or not isinstance(latents.get("samples"), torch.Tensor):
+            raise TypeError("Invalid LATENT input; expected a dict with a torch.Tensor 'samples' entry.")
+        init_lat = latents["samples"]
 
     pil_images, out_latents, out_prior = model.run_pipeline(
         prompt=prompt,
@@ -1129,11 +1180,15 @@ class GLMImageReferenceStack:
     def stack(
         self, image_1=None, image_2=None, image_3=None, image_4=None, image_5=None, image_6=None, previous_stack=None
     ):
-        out: List[Image.Image] = list(previous_stack) if previous_stack else []
+        out: List[Image.Image] = []
+        if previous_stack is not None:
+            if not isinstance(previous_stack, GLMImageList):
+                raise TypeError("Invalid GLM_IMAGE_LIST handle for previous_stack.")
+            out.extend(previous_stack.images)
         for t in (image_1, image_2, image_3, image_4, image_5, image_6):
             if t is not None:
                 out.extend(_comfy_image_to_pils(t))
-        return (out,)
+        return (GLMImageList(out),)
 
 
 class GLMImagePriorGenerate:

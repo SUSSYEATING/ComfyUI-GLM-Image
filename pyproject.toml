@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-glm-image"
 description = "Native ComfyUI DynamicVRAM custom nodes for zai-org/GLM-Image and SUSSYEATING/GLM-Image-ConvRot (INT8, INT6, INT4 & BF16)."
-version = "1.0.1"
+version = "1.0.2"
 license = { file = "LICENSE" }
 dependencies = [
     "comfy-kitchen>=0.2.41",
