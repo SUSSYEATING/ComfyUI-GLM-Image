@@ -341,7 +341,7 @@ def apply_convrot_for_comfy(
     """Load ConvRot weights onto CPU via memory-mapped comfy.utils.load_torch_file and opt into DynamicVRAM."""
     import comfy.utils
 
-    sd = comfy.utils.load_torch_file(safetensors_path)
+    sd = comfy.utils.load_torch_file(safetensors_path, safe_load=True)
     hydrated_fmt = hydrate_convrot_to_quantized_tensors(safetensors_path, sd, compute_dtype)
     if hydrated_fmt is not None:
         missing, _ = module.load_state_dict(sd, strict=False, assign=True)

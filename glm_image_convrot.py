@@ -328,19 +328,20 @@ def load_glm_image_convrot(
     from diffusers import GlmImageTransformer2DModel
     from transformers import AutoConfig, GlmImageForConditionalGeneration
 
-    kwargs = {"dtype": dtype}
+    kwargs = {"dtype": dtype, "trust_remote_code": False, "use_safetensors": True}
     info = {}
 
     if transformer_path is not None:
         tcfg_path = os.path.join(base_model, "transformer", "config.json")
-        tcfg = json.load(open(tcfg_path, "r", encoding="utf-8"))
+        with open(tcfg_path, "r", encoding="utf-8") as f:
+            tcfg = json.load(f)
         with torch.device("meta"):
             transformer = GlmImageTransformer2DModel.from_config(tcfg)
         info["transformer"] = apply_convrot_state_dict(transformer, transformer_path, device=device, dtype=dtype)
         kwargs["transformer"] = transformer
 
     if vlm_path is not None:
-        vcfg = AutoConfig.from_pretrained(os.path.join(base_model, "vision_language_encoder"))
+        vcfg = AutoConfig.from_pretrained(os.path.join(base_model, "vision_language_encoder"), trust_remote_code=False)
         with torch.device("meta"):
             vlm = GlmImageForConditionalGeneration(vcfg)
         info["vision_language_encoder"] = apply_convrot_state_dict(vlm, vlm_path, device=device, dtype=dtype)

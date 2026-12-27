@@ -40,6 +40,9 @@ from .model_patcher import (
 LOG = logging.getLogger("ComfyUI-GLM-Image")
 
 NONE_OPTION = "none (use base BF16)"
+ALLOWED_BASE_REPOS = ("zai-org/GLM-Image",)
+_BLOCKED_BASE_EXTENSIONS = (".py", ".pyc", ".pyo", ".so", ".pyd", ".dll")
+_ALLOWED_DIFFUSERS_LIBS = {"diffusers", "transformers", None}
 DTYPE_MAP = {
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
@@ -51,6 +54,149 @@ _GLM_MODEL_DIR = os.path.join(folder_paths.models_dir, "glm_image")
 os.makedirs(_GLM_MODEL_DIR, exist_ok=True)
 if "glm_image" not in folder_paths.folder_names_and_paths:
     folder_paths.add_model_folder_path("glm_image", _GLM_MODEL_DIR)
+
+
+def _get_folder_roots(folder_keys: Tuple[str, ...]) -> List[str]:
+    """Return normalized absolute folder paths for `folder_keys` (supports ComfyUI legacy aliases like unet/clip)."""
+    roots: List[str] = []
+    seen = set()
+    for fk in folder_keys:
+        try:
+            paths = folder_paths.get_folder_paths(fk)
+        except Exception:
+            paths = []
+        for p in paths:
+            ap = os.path.abspath(str(p))
+            key = os.path.normcase(ap)
+            if key not in seen:
+                seen.add(key)
+                roots.append(ap)
+    if "glm_image" in folder_keys:
+        ap = os.path.abspath(_GLM_MODEL_DIR)
+        key = os.path.normcase(ap)
+        if key not in seen:
+            roots.append(ap)
+    return roots
+
+
+def _assert_safe_relative_name(value: str) -> str:
+    """Reject empty, non-string, NUL, drive/UNC, absolute, or `..` inputs BEFORE touching the filesystem."""
+    if not isinstance(value, str):
+        raise ValueError("Invalid model path.")
+    s = value.strip()
+    if not s or "\0" in s or ":" in s:
+        raise ValueError("Invalid model path.")
+    if s.startswith(("/", "\\")):
+        raise ValueError("Invalid model path.")
+    parts = s.replace("\\", "/").split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("Invalid model path.")
+    return s
+
+
+def _is_under_roots(path: str, roots: List[str]) -> bool:
+    """Lexical containment check (no filesystem access): works with symlinks, junctions, and mapped drives."""
+    if not isinstance(path, str) or not path or "\0" in path:
+        return False
+    p_abs = os.path.normcase(os.path.abspath(path))
+    for root in roots:
+        r_abs = os.path.normcase(os.path.abspath(str(root)))
+        try:
+            if p_abs != r_abs and os.path.commonpath([r_abs, p_abs]) == r_abs:
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _check_config_dict_safe(node: Any, attn: bool = False) -> None:
+    """Recursively reject `auto_map` and path-like custom `attn_implementation` entries in any JSON config."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            ks = str(k)
+            if ks == "auto_map":
+                raise ValueError("auto_map is not permitted in GLM-Image config.json.")
+            _check_config_dict_safe(v, attn or ("attn_implementation" in ks))
+    elif isinstance(node, list):
+        for v in node:
+            _check_config_dict_safe(v, attn)
+    elif attn and isinstance(node, str) and ("/" in node or "\\" in node):
+        raise ValueError("Custom attention implementation paths are not permitted.")
+
+
+def _list_glm_base_models() -> List[str]:
+    """Fixed official Hugging Face allowlist plus local base folders strictly inside ComfyUI/models/glm_image/."""
+    opts: List[str] = list(ALLOWED_BASE_REPOS)
+    seen = set(opts)
+    for root in _get_folder_roots(("glm_image",)):
+        if not os.path.isdir(root):
+            continue
+        try:
+            entries = sorted(os.listdir(root))
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.startswith("."):
+                continue
+            cand = os.path.join(root, entry)
+            if not _is_under_roots(cand, [root]):
+                continue
+            if os.path.isdir(cand) and os.path.isfile(os.path.join(cand, "model_index.json")):
+                if entry not in seen:
+                    seen.add(entry)
+                    opts.append(entry)
+    return opts
+
+
+def _validate_glm_base_dir(base_dir: str) -> str:
+    """Verify `base_dir` is strictly inside registered `glm_image` model folders and ships no custom code."""
+    roots = _get_folder_roots(("glm_image",))
+    if not _is_under_roots(base_dir, roots) or not os.path.isdir(base_dir):
+        raise ValueError("Invalid GLM-Image base model directory.")
+
+    abs_base = os.path.abspath(base_dir)
+    idx_path = os.path.join(abs_base, "model_index.json")
+    if not _is_under_roots(idx_path, [abs_base]) or not os.path.isfile(idx_path):
+        raise ValueError("Invalid GLM-Image base model directory.")
+
+    with open(idx_path, "r", encoding="utf-8") as f:
+        index = json.load(f)
+    if not isinstance(index, dict):
+        raise ValueError("Invalid GLM-Image model_index.json.")
+    if index.get("_class_name") != "GlmImagePipeline":
+        raise ValueError("Unsupported GLM-Image pipeline class in model_index.json.")
+    if "custom_pipeline" in index:
+        raise ValueError("Custom pipelines are not permitted in GLM-Image base_model.")
+
+    for k, v in index.items():
+        if k.startswith("_"):
+            continue
+        if isinstance(v, list) and len(v) == 2:
+            lib = v[0]
+            if lib not in _ALLOWED_DIFFUSERS_LIBS:
+                raise ValueError(f"Unsupported pipeline component library in model_index.json: {lib!r}")
+
+    # Follow user-placed links with cycle protection so linked subfolders are also scanned for code/auto_map
+    visited_real = set()
+    for cur_root, dirs, files in os.walk(abs_base, followlinks=True):
+        cur_real = os.path.normcase(os.path.realpath(cur_root))
+        if cur_real in visited_real:
+            dirs[:] = []
+            continue
+        visited_real.add(cur_real)
+        if not _is_under_roots(cur_root, roots):
+            raise ValueError("Invalid GLM-Image base model directory.")
+        for fn in files:
+            fpath = os.path.join(cur_root, fn)
+            low = fn.lower()
+            if low.endswith(_BLOCKED_BASE_EXTENSIONS):
+                raise ValueError("Code files are not permitted inside GLM-Image base_model directory.")
+            if low.endswith("config.json"):
+                with open(fpath, "r", encoding="utf-8") as cf:
+                    cfg = json.load(cf)
+                _check_config_dict_safe(cfg)
+
+    return abs_base
 
 
 def _list_glm_safetensors(role_hint: str) -> List[str]:
@@ -95,53 +241,73 @@ def _list_glm_safetensors(role_hint: str) -> List[str]:
 def _resolve_model_file(selection: str) -> Optional[str]:
     if not selection or selection == NONE_OPTION:
         return None
-    if os.path.isfile(selection):
-        return selection
-    for folder_key in ("glm_image", "diffusion_models", "unet", "text_encoders", "clip"):
+    clean = _assert_safe_relative_name(selection)
+    if not clean.lower().endswith(".safetensors"):
+        raise ValueError("Invalid GLM-Image checkpoint selection.")
+
+    search_keys = ("glm_image", "diffusion_models", "unet", "text_encoders", "clip")
+    for folder_key in search_keys:
         prefix = f"{folder_key}/"
-        if selection.startswith(prefix):
-            p = folder_paths.get_full_path(folder_key, selection[len(prefix) :])
-            if p and os.path.isfile(p):
-                return p
-    p = folder_paths.get_full_path("glm_image", selection)
-    if p and os.path.isfile(p):
-        return p
-    raise FileNotFoundError(
-        f"GLM-Image checkpoint '{selection}' not found in ComfyUI/models/glm_image/."
+        if clean.startswith(prefix):
+            rel = _assert_safe_relative_name(clean[len(prefix) :])
+            p = folder_paths.get_full_path(folder_key, rel)
+            roots = _get_folder_roots((folder_key,))
+            if p and _is_under_roots(p, roots) and os.path.isfile(p):
+                return os.path.abspath(p)
+            raise FileNotFoundError("GLM-Image checkpoint not found in registered ComfyUI model folders.")
+
+    p = folder_paths.get_full_path("glm_image", clean)
+    roots = _get_folder_roots(("glm_image",))
+    if p and _is_under_roots(p, roots) and os.path.isfile(p):
+        return os.path.abspath(p)
+    raise FileNotFoundError("GLM-Image checkpoint not found in registered ComfyUI model folders.")
+
+
+def _ensure_base_support(base_model_selection: str, need_bf16_dit: bool, need_bf16_vlm: bool) -> str:
+    """Resolve `base_model_selection` strictly from ALLOWED_BASE_REPOS or a local subfolder under models/glm_image/."""
+    if not isinstance(base_model_selection, str):
+        raise ValueError("Invalid GLM-Image base_model selection.")
+    sel = base_model_selection.strip() or ALLOWED_BASE_REPOS[0]
+
+    # 1. Fixed official Hugging Face allowlist -> download support/base files into ComfyUI/models/glm_image/
+    if sel in ALLOWED_BASE_REPOS:
+        from huggingface_hub import snapshot_download
+
+        safe_name = sel.replace("/", "__").replace(":", "_")
+        subdir = "base_full" if (need_bf16_dit or need_bf16_vlm) else "base_support"
+        local_dir = os.path.join(_GLM_MODEL_DIR, f"{safe_name}__{subdir}")
+
+        ignore_patterns: List[str] = ["*.py", "*.bin", "*.bin.*", "*.pt", "*.pth", "*.ckpt", "*.pkl"]
+        if not need_bf16_dit:
+            ignore_patterns.extend(["transformer/*.safetensors*"])
+        if not need_bf16_vlm:
+            ignore_patterns.extend(["vision_language_encoder/*.safetensors*"])
+
+        if not os.path.isfile(os.path.join(local_dir, "model_index.json")):
+            LOG.info(
+                "Downloading GLM-Image base files from %s -> %s (ignore=%s)",
+                sel,
+                local_dir,
+                ignore_patterns,
+            )
+            snapshot_download(
+                repo_id=sel,
+                local_dir=local_dir,
+                ignore_patterns=ignore_patterns,
+            )
+        return _validate_glm_base_dir(local_dir)
+
+    # 2. Otherwise must be a safe relative folder name strictly inside registered models/glm_image/
+    clean = _assert_safe_relative_name(sel)
+    roots = _get_folder_roots(("glm_image",))
+    for root in roots:
+        cand = os.path.join(root, clean)
+        if _is_under_roots(cand, [root]) and os.path.isdir(cand):
+            return _validate_glm_base_dir(cand)
+
+    raise ValueError(
+        f"GLM-Image base_model must be one of {list(ALLOWED_BASE_REPOS)} or a local folder under ComfyUI/models/glm_image/."
     )
-
-
-def _ensure_base_support(base_model_repo_or_path: str, need_bf16_dit: bool, need_bf16_vlm: bool) -> str:
-    if os.path.isdir(base_model_repo_or_path) and os.path.isfile(
-        os.path.join(base_model_repo_or_path, "model_index.json")
-    ):
-        return base_model_repo_or_path
-
-    from huggingface_hub import snapshot_download
-
-    safe_name = base_model_repo_or_path.replace("/", "__").replace(":", "_")
-    subdir = "base_full" if (need_bf16_dit or need_bf16_vlm) else "base_support"
-    local_dir = os.path.join(_GLM_MODEL_DIR, f"{safe_name}__{subdir}")
-
-    ignore_patterns: List[str] = []
-    if not need_bf16_dit:
-        ignore_patterns.extend(["transformer/*.safetensors*", "transformer/*.bin*"])
-    if not need_bf16_vlm:
-        ignore_patterns.extend(["vision_language_encoder/*.safetensors*", "vision_language_encoder/*.bin*"])
-
-    if not os.path.isfile(os.path.join(local_dir, "model_index.json")):
-        LOG.info(
-            "Downloading GLM-Image base files from %s -> %s (ignore=%s)",
-            base_model_repo_or_path,
-            local_dir,
-            ignore_patterns,
-        )
-        snapshot_download(
-            repo_id=base_model_repo_or_path,
-            local_dir=local_dir,
-            ignore_patterns=ignore_patterns or None,
-        )
-    return local_dir
 
 
 def _comfy_image_to_pils(img_tensor: torch.Tensor) -> List[Image.Image]:
@@ -236,6 +402,26 @@ def _comfy_offload_device():
     return torch.device("cpu")
 
 
+class GLMPriorBundle:
+    """Opaque in-memory handle for GLM-Image AR VLM prior tokens (cannot be forged via JSON API prompts)."""
+
+    __slots__ = ("prior_token_ids", "prior_token_image_ids", "source_image_grid_thw", "width", "height")
+
+    def __init__(
+        self,
+        prior_token_ids: torch.Tensor,
+        prior_token_image_ids: Optional[List[torch.Tensor]],
+        source_image_grid_thw: Optional[List[torch.Tensor]],
+        width: int,
+        height: int,
+    ):
+        self.prior_token_ids = prior_token_ids
+        self.prior_token_image_ids = prior_token_image_ids
+        self.source_image_grid_thw = source_image_grid_thw
+        self.width = int(width)
+        self.height = int(height)
+
+
 class GLMImageHandle:
     """Holds GlmImagePipeline whose 4 submodules are managed by native ComfyUI CoreModelPatchers."""
 
@@ -273,14 +459,22 @@ class GLMImageHandle:
         if self.pipe is not None:
             return self.pipe
 
+        safe_base = _validate_glm_base_dir(self.base_dir)
         from diffusers import GlmImagePipeline, GlmImageTransformer2DModel
         from transformers import AutoConfig, GlmImageForConditionalGeneration
 
-        kwargs: dict[str, Any] = {"dtype": self.dtype}
+        kwargs: dict[str, Any] = {
+            "dtype": self.dtype,
+            "local_files_only": True,
+            "trust_remote_code": False,
+            "use_safetensors": True,
+        }
         info: dict[str, Any] = {}
 
         if self.transformer_path is not None:
-            tcfg = json.load(open(os.path.join(self.base_dir, "transformer", "config.json"), "r", encoding="utf-8"))
+            tcfg_path = os.path.join(safe_base, "transformer", "config.json")
+            with open(tcfg_path, "r", encoding="utf-8") as f:
+                tcfg = json.load(f)
             with torch.device("meta"):
                 transformer = GlmImageTransformer2DModel.from_config(tcfg)
             info["transformer"] = apply_convrot_for_comfy(
@@ -289,7 +483,11 @@ class GLMImageHandle:
             kwargs["transformer"] = transformer
 
         if self.vlm_path is not None:
-            vcfg = AutoConfig.from_pretrained(os.path.join(self.base_dir, "vision_language_encoder"))
+            vcfg = AutoConfig.from_pretrained(
+                os.path.join(safe_base, "vision_language_encoder"),
+                local_files_only=True,
+                trust_remote_code=False,
+            )
             with torch.device("meta"):
                 vlm = GlmImageForConditionalGeneration(vcfg)
             info["vision_language_encoder"] = apply_convrot_for_comfy(
@@ -297,7 +495,7 @@ class GLMImageHandle:
             )
             kwargs["vision_language_encoder"] = vlm
 
-        pipe = GlmImagePipeline.from_pretrained(self.base_dir, **kwargs)
+        pipe = GlmImagePipeline.from_pretrained(safe_base, **kwargs)
         if self.i2i_compat_patch:
             info["i2i_vqmodel_patched"] = gic.patch_glm_i2i_vqmodel(pipe)
 
@@ -439,9 +637,11 @@ class GLMImageHandle:
 
         # 1. Stage 1: AR VLM Prior (ComfyUI DynamicVRAM loads/streams VLM on demand)
         if prior_bundle is not None:
-            p_ids_cpu = prior_bundle["prior_token_ids"]
-            p_img_cpu = prior_bundle.get("prior_token_image_ids")
-            g_thw_cpu = prior_bundle.get("source_image_grid_thw")
+            if not isinstance(prior_bundle, GLMPriorBundle):
+                raise TypeError("Invalid GLM_PRIOR_TOKENS handle.")
+            p_ids_cpu = prior_bundle.prior_token_ids
+            p_img_cpu = prior_bundle.prior_token_image_ids
+            g_thw_cpu = prior_bundle.source_image_grid_thw
         else:
             p_ids_cpu, p_img_cpu, g_thw_cpu = self.generate_prior_only(
                 prompt=prompt,
@@ -456,13 +656,13 @@ class GLMImageHandle:
                 ar_repetition_penalty=ar_repetition_penalty,
             )
 
-        out_prior_bundle = {
-            "prior_token_ids": p_ids_cpu,
-            "prior_token_image_ids": p_img_cpu,
-            "source_image_grid_thw": g_thw_cpu,
-            "width": width,
-            "height": height,
-        }
+        out_prior_bundle = GLMPriorBundle(
+            prior_token_ids=p_ids_cpu,
+            prior_token_image_ids=p_img_cpu,
+            source_image_grid_thw=g_thw_cpu,
+            width=width,
+            height=height,
+        )
 
         # 2. Stage 2: ByT5 Glyph Encoder (batch_size=1; pipe repeats for num_images_per_prompt)
         self._load_patchers([self.text_patcher])
@@ -625,8 +825,12 @@ def _execute_generation(
     custom_sigmas: str = "",
     custom_timesteps: str = "",
 ):
-    if prior_tokens is not None and "width" in prior_tokens and "height" in prior_tokens:
-        w, h = _round_mult32(prior_tokens["width"]), _round_mult32(prior_tokens["height"])
+    if not isinstance(model, GLMImageHandle):
+        raise TypeError("Invalid GLM_IMAGE_PIPE handle.")
+    if prior_tokens is not None:
+        if not isinstance(prior_tokens, GLMPriorBundle):
+            raise TypeError("Invalid GLM_PRIOR_TOKENS handle.")
+        w, h = _round_mult32(prior_tokens.width), _round_mult32(prior_tokens.height)
     elif use_original_size and cond_images:
         w, h = _round_mult32(cond_images[0].width), _round_mult32(cond_images[0].height)
     else:
@@ -673,11 +877,12 @@ class GLMImageModelLoader:
 
     @classmethod
     def INPUT_TYPES(cls):
+        base_opts = _list_glm_base_models()
         return {
             "required": {
                 "transformer_model": (_list_glm_safetensors("transformer"),),
                 "vlm_model": (_list_glm_safetensors("vlm"),),
-                "base_model": ("STRING", {"default": "zai-org/GLM-Image", "multiline": False}),
+                "base_model": (base_opts, {"default": base_opts[0]}),
                 "dtype": (list(DTYPE_MAP.keys()), {"default": "bfloat16"}),
             },
             "optional": {
@@ -701,7 +906,7 @@ class GLMImageModelLoader:
         t_path = _resolve_model_file(transformer_model)
         v_path = _resolve_model_file(vlm_model)
         base_dir = _ensure_base_support(
-            base_model.strip() or "zai-org/GLM-Image",
+            base_model,
             need_bf16_dit=(t_path is None),
             need_bf16_vlm=(v_path is None),
         )
@@ -967,6 +1172,8 @@ class GLMImagePriorGenerate:
         ar_temperature, ar_top_p, ar_top_k, ar_repetition_penalty,
         image_1=None, image_2=None, extra_images=None, use_original_size=False,
     ):
+        if not isinstance(model, GLMImageHandle):
+            raise TypeError("Invalid GLM_IMAGE_PIPE handle.")
         cond_images = _collect_condition_images((image_1, image_2), extra_images)
         if use_original_size and cond_images:
             w, h = _round_mult32(cond_images[0].width), _round_mult32(cond_images[0].height)
@@ -978,13 +1185,13 @@ class GLMImagePriorGenerate:
             ar_seed=ar_seed, ar_do_sample=ar_do_sample, ar_temperature=ar_temperature,
             ar_top_p=ar_top_p, ar_top_k=ar_top_k, ar_repetition_penalty=ar_repetition_penalty,
         )
-        bundle = {
-            "prior_token_ids": p_ids,
-            "prior_token_image_ids": p_img,
-            "source_image_grid_thw": g_thw,
-            "width": w,
-            "height": h,
-        }
+        bundle = GLMPriorBundle(
+            prior_token_ids=p_ids,
+            prior_token_image_ids=p_img,
+            source_image_grid_thw=g_thw,
+            width=w,
+            height=h,
+        )
         info = f"size={w}x{h} prior_tokens={tuple(p_ids.shape)} cond_images={len(cond_images) if cond_images else 0}"
         return (bundle, info)
 
