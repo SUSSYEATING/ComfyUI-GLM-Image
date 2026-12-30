@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-glm-image"
 description = "Native ComfyUI DynamicVRAM custom nodes for zai-org/GLM-Image and SUSSYEATING/GLM-Image-ConvRot (INT8, INT6, INT4 & BF16)."
-version = "1.0.2"
+version = "1.0.3"
 license = { file = "LICENSE" }
 dependencies = [
     "comfy-kitchen>=0.2.41",
@@ -23,4 +23,5 @@ Documentation = "https://huggingface.co/SUSSYEATING/GLM-Image-ConvRot"
 [tool.comfy]
 PublisherId = "sussyeating"
 DisplayName = "ComfyUI GLM-Image"
-Icon = ""
+Icon = "https://raw.githubusercontent.com/SUSSYEATING/ComfyUI-GLM-Image/main/assets/icon.png"
+Banner = "https://raw.githubusercontent.com/SUSSYEATING/ComfyUI-GLM-Image/main/assets/banner.png"
