@@ -51,6 +51,19 @@ pip install -r ComfyUI-GLM-Image/requirements.txt
 
 ---
 
+## Example Workflows
+
+Drag any image below into ComfyUI to load the workflow, or download the JSON directly. Also available in ComfyUI's **Templates** browser after installing the node pack.
+
+<table>
+<tr>
+<td align="center"><img src="example_workflows/glm_image_t2i.png" width="200" alt="Text to Image"><br><b>Text to Image</b><br><a href="example_workflows/glm_image_t2i.json">JSON</a> · <a href="example_workflows/glm_image_t2i.png">PNG</a></td>
+<td align="center"><img src="example_workflows/glm_image_edit.png" width="200" alt="Image Edit"><br><b>Image Edit</b><br><a href="example_workflows/glm_image_edit.json">JSON</a> · <a href="example_workflows/glm_image_edit.png">PNG</a></td>
+</tr>
+</table>
+
+---
+
 ## License
 
 MIT License (see [`LICENSE`](./LICENSE) and [`NOTICE`](./NOTICE)).
